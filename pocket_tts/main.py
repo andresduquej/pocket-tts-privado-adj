@@ -193,21 +193,28 @@ def write_to_queue(queue, text_to_generate, model_state, frames_after_eos, save_
         disk_writer = StreamingWAVWriter(disk_file, sample_rate)
         disk_writer.write_header(sample_rate)
 
-    audio_chunks = tts_model.generate_audio_stream(
-        model_state=model_state,
-        text_to_generate=text_to_generate,
-        frames_after_eos=frames_after_eos,
-    )
-    for chunk in audio_chunks:
-        stream_writer.write_pcm_data(chunk)
-        if disk_writer is not None:
-            disk_writer.write_pcm_data(chunk)
+    try:
+        audio_chunks = tts_model.generate_audio_stream(
+            model_state=model_state,
+            text_to_generate=text_to_generate,
+            frames_after_eos=frames_after_eos,
+        )
+        for chunk in audio_chunks:
+            stream_writer.write_pcm_data(chunk)
+            if disk_writer is not None:
+                disk_writer.write_pcm_data(chunk)
 
-    stream_writer.finalize()
-    if disk_writer is not None:
-        disk_writer.finalize()
-        disk_file.close()
-    stream_target.close()
+        stream_writer.finalize()
+        if disk_writer is not None:
+            disk_writer.finalize()
+    except Exception as exc:
+        # Sin esto, un fallo a mitad de la generación dejaba al navegador esperando para siempre.
+        logger.exception("Falló la generación de audio")
+        queue.put(exc)
+    finally:
+        if disk_file is not None:
+            disk_file.close()
+        stream_target.close()
 
 
 def generate_data_with_state(
@@ -228,10 +235,26 @@ def generate_data_with_state(
         data = queue.get()
         if data is None:
             break
+        if isinstance(data, Exception):
+            thread.join()
+            raise data
         i += 1
         yield data
 
     thread.join()
+
+
+def _require_voice_cloning():
+    """Da un mensaje claro si el modelo se cargó sin clonación (falta el acceso en Hugging Face)."""
+    if not tts_model.has_voice_cloning:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "El motor cargó sin clonación de voz. Acepta los términos en "
+                "https://huggingface.co/kyutai/pocket-tts, ejecuta 'uvx hf auth login' "
+                "y reinicia el clonador."
+            ),
+        )
 
 
 @web_app.post("/tts")
@@ -292,8 +315,10 @@ def text_to_speech(
         voice_path = _safe_voice_path(saved_voice)
         if not voice_path.is_file():
             raise HTTPException(status_code=404, detail=f"Saved voice not found: {saved_voice}")
+        _require_voice_cloning()
         model_state = tts_model.get_state_for_audio_prompt(voice_path, truncate=True)
     elif voice_wav is not None:
+        _require_voice_cloning()
         # Use uploaded voice file - preserve extension for format detection
         suffix = Path(voice_wav.filename).suffix if voice_wav.filename else ".wav"
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp_file:
